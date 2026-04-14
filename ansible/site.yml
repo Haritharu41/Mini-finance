@@ -1,0 +1,125 @@
+
+
+##############################################################################
+# PLAY 1 — Install & Configure Nginx
+##############################################################################
+- name: Install and configure Nginx
+  hosts: web        # targets the [web] group in inventory.ini
+
+  become: true
+
+  tasks:
+
+    - name: Update apt package cache
+      # CONCEPT: ansible.builtin.apt is the module for Debian/Ubuntu packages.
+      # update_cache: yes = runs "apt update" before doing anything.
+      # cache_valid_time: 3600 = skip update if cache is less than 1 hour old.
+      # This prevents redundant "apt update" calls on repeated runs.
+      ansible.builtin.apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install nginx and git
+      ansible.builtin.apt:
+        name:
+          - nginx
+          - git
+        state: present  # "present" = install if not installed, do nothing if already there
+                        # "latest"  = upgrade to newest version
+                        # "absent"  = uninstall
+
+    - name: Ensure nginx service is started and enabled
+      # CONCEPT: ansible.builtin.service manages system services.
+      # state: started  = start it now if it isn't running
+      # enabled: yes    = enable it to auto-start on reboot (systemctl enable)
+      # Both can be set independently. Here we want both.
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: yes
+
+
+##############################################################################
+# PLAY 2 — Clone & Deploy Mini Finance Site
+##############################################################################
+- name: Clone and deploy Mini Finance site
+  hosts: web
+  become: true
+
+  # CONCEPT: handlers are tasks that run ONLY when notified by another task.
+  # They run ONCE at the END of the play, even if notified multiple times.
+  # Use case: restart/reload a service only if its config actually changed.
+  # Without handlers you'd reload Nginx even when nothing changed.
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded   # "reloaded" = graceful reload (no downtime)
+                          # vs "restarted" = kill + start (brief downtime)
+
+  tasks:
+
+    - name: Clone mini-finance repo
+      ansible.builtin.shell: |
+       rm -rf /tmp/mini_finance
+       git clone https://github.com/pravinmishraaws/mini_finance.git /tmp/mini_finance
+      args:
+       creates: /tmp/mini_finance
+
+    - name: Sync site files to /var/www/html
+      ansible.builtin.copy:
+        src: "/tmp/mini_finance/"   # trailing slash = copy CONTENTS of dir, not the dir itself
+        dest: "/var/www/html/"
+        remote_src: yes            # both src and dest are on the REMOTE (VM), not your machine
+      # "notify" triggers the handler when this task reports "changed"
+      # (i.e. the files were different and actually copied)
+      notify: Reload nginx
+
+    - name: Set ownership of /var/www/html to www-data
+      # CONCEPT: www-data is the user Nginx runs as.
+      # If Nginx can't read the files, it returns 403 Forbidden.
+      # owner and group must be www-data so Nginx can serve them.
+      ansible.builtin.file:
+        path: "/var/www/html"
+        owner: www-data
+        group: www-data
+        recurse: yes   # apply recursively to all files/directories inside
+        state: directory
+
+
+##############################################################################
+# PLAY 3 — Verify Deployment
+##############################################################################
+- name: Verify the site is reachable
+
+  hosts: localhost
+  become: false   # no sudo needed for an HTTP check
+  gather_facts: false  # skip collecting system info — not needed here, speeds up play
+
+  vars:
+    # CONCEPT: hostvars['1.2.3.4']['ansible_host'] would give us the dynamic IP,
+    target_ip: "{{ groups['web'][0] }}"
+
+  tasks:
+
+    - name: Check that HTTP 200 is returned from the site
+      # CONCEPT: ansible.builtin.uri makes an HTTP request.
+      # status_code: [200] means "this task succeeds ONLY if the response is 200".
+      # If Nginx isn't running, or the files aren't there, you'll get
+      # a non-200 and the play will FAIL — which is what we want. Fail fast.
+      ansible.builtin.uri:
+        url: "http://{{ target_ip }}"
+        method: GET
+        status_code: [200]
+        timeout: 10
+      register: http_result   # store the response in a variable for the next task
+
+    - name: Assert HTTP 200 was received
+      # CONCEPT: ansible.builtin.assert validates conditions.
+      # If the condition is false, the play FAILS with your custom message.
+      # This is your automated test — like a smoke test in CI/CD.
+      ansible.builtin.assert:
+        that:
+          - http_result.status == 200
+        success_msg: "✓ Site is UP — HTTP 200 received from http://{{ target_ip }}"
+        fail_msg:    "✗ Site check FAILED — got {{ http_result.status }}"
